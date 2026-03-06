@@ -5,17 +5,20 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.location.Location
 import android.os.HandlerThread
+import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.google.android.gms.common.api.ResolvableApiException
 import com.google.android.gms.location.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
 
 
 class LocationViewModel(
@@ -37,16 +40,19 @@ class LocationViewModel(
     val uiState: StateFlow<LocationUiState> = _uiState.asStateFlow()
 
     private var locationCallback: LocationCallback? = null
-    private val backgroundLooper by lazy { HandlerThread("LocationThread").apply { start() }.looper }
 
     fun startLocationUpdates() {
+        // Останавливаем предыдущие обновления
         stopLocationUpdates()
+
         if (!hasLocationPermission()) {
             _uiState.value = LocationUiState.PermissionRequired
             return
         }
+
         viewModelScope.launch {
             try {
+                // Проверка настроек локации
                 val locationRequest = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000).build()
                 val settingsRequest = LocationSettingsRequest.Builder()
                     .addLocationRequest(locationRequest)
@@ -54,41 +60,35 @@ class LocationViewModel(
 
                 settingsClient.checkLocationSettings(settingsRequest).await()
 
-                val currentRequest = CurrentLocationRequest.Builder()
-                    .setPriority(Priority.PRIORITY_HIGH_ACCURACY)
-                    .setMaxUpdateAgeMillis(0)
-                    .setDurationMillis(30000)
-                    .build()
-
-                val currentLocation = fusedLocationClient.getCurrentLocation(currentRequest, null).await()
-                if (currentLocation != null) {
-                    _location.value = currentLocation
-                    _uiState.value = LocationUiState.LocationReceived(currentLocation)
-                }
+                // Запускаем обновления через корутину
                 val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 5000)
                     .setMinUpdateIntervalMillis(2000)
                     .setMaxUpdateDelayMillis(10000)
                     .build()
 
+                // Создаём callback один раз
                 locationCallback = object : LocationCallback() {
                     override fun onLocationResult(result: LocationResult) {
-                        Log.d("LocationVM", "Новая локация: ${result.lastLocation}")
-                        _location.value = result.lastLocation
-                        _uiState.value = LocationUiState.LocationReceived(result.lastLocation!!)
+                        val newLocation = result.lastLocation ?: return
+                        Log.d("LocationVM", "Новая локация: $newLocation")
+                        _location.value = newLocation
+                        _uiState.value = LocationUiState.LocationReceived(newLocation)
                     }
 
                     override fun onLocationAvailability(availability: LocationAvailability) {
                         if (!availability.isLocationAvailable) {
-                          //
+                            //
                         }
                     }
                 }
 
-                fusedLocationClient.requestLocationUpdates(
-                    request,
-                    locationCallback!!,
-                    backgroundLooper
-                )
+                withContext(Dispatchers.IO) {
+                    fusedLocationClient.requestLocationUpdates(
+                        request,
+                        locationCallback!!,
+                        Looper.getMainLooper()
+                    ).await()
+                }
 
                 _uiState.value = LocationUiState.Updating
 
